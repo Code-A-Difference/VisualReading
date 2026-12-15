@@ -472,7 +472,7 @@
   var ptrs = new Map(), pinch0 = null, dragMoved = false;
   stage.addEventListener('pointerdown', function (e) {
     if (e.target.closest('button')) return;
-    stage.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY }); dragMoved = false;
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY }); if (ptrs.size === 1) dragMoved = false;
     if (ptrs.size === 2) { var a = Array.from(ptrs.values()); pinch0 = { d: Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y), z: view.z }; }
   });
   stage.addEventListener('pointermove', function (e) {
@@ -484,45 +484,51 @@
       setZoom(pinch0.z * d / pinch0.d, (a[0].x + a[1].x) / 2 - r.left, (a[0].y + a[1].y) / 2 - r.top); dragMoved = true;
     } else if (ptrs.size === 1) {
       var dx = e.clientX - p.x, dy = e.clientY - p.y;
-      if (Math.abs(dx) + Math.abs(dy) > 2) dragMoved = true;
+      // only a real drag holds on to the pointer, so a tap still reaches the word under it
+      if (!dragMoved && Math.hypot(e.clientX - p.x0, e.clientY - p.y0) > 6) { dragMoved = true; stage.setPointerCapture(e.pointerId); }
       p.x = e.clientX; p.y = e.clientY;
       if (view.z / view.nativeZ > 1.001) { view.tx += dx; view.ty += dy; apply(); }
     }
   });
   function endPtr(e) { ptrs.delete(e.pointerId); if (ptrs.size < 2) pinch0 = null; }
-  stage.addEventListener('pointerup', endPtr); stage.addEventListener('pointercancel', endPtr);
+  window.addEventListener('pointerup', endPtr); window.addEventListener('pointercancel', endPtr);
   stage.addEventListener('wheel', function (e) { e.preventDefault(); var r = stage.getBoundingClientRect(); setZoom(view.z * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e.clientX - r.left, e.clientY - r.top); }, { passive: false });
   new ResizeObserver(function () { layout(); repage(); }).observe(stage);
 
   /* -------------------------------------------------------------- camera */
-  var frozenMode = false;
+  var frozenMode = false, camRun = 0;         // camRun goes up each time the camera starts or stops, so a late start can tell it is out of date
   function notice(title, text, show) { app.setAttribute('data-cam', show ? 'off' : 'on'); $('notice').hidden = !show; $('notice-title').textContent = title || ''; $('notice-text').textContent = text || ''; }
-  async function startCamera() {
+  async function startCamera(quiet) {           // quiet: leave the message that is on screen
     stopCamera();
+    var run = camRun, got;
     notice('', '', false);
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { notice('No camera here', 'This browser can’t use a camera. You can still read a photo.', true); say('No camera. Choose a photo instead.', true); return; }
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+      got = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
     } catch (e) {
+      if (run !== camRun) return;
       var denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
       notice(denied ? 'Camera is blocked' : 'Camera didn’t start', denied ? 'Allow the camera in your browser’s address bar, then press the button below. Or read a photo instead.' : 'Another app may be using it. Close it and try again, or read a photo instead.', true);
       say(denied ? 'Camera is blocked.' : 'Camera didn’t start.', true); haveCamera = false; return;
     }
-    haveCamera = true;
+    if (run !== camRun) { got.getTracks().forEach(function (t) { t.stop(); }); return; }   // a photo was opened meanwhile
+    stream = got;
     track = stream.getVideoTracks()[0];
     caps = (track.getCapabilities && track.getCapabilities()) || {};
     video.srcObject = stream;
     await video.play().catch(function () {});
+    if (run !== camRun) return;
+    haveCamera = true;
     var st = track.getSettings ? track.getSettings() : {};
     media = { w: video.videoWidth || st.width || 1280, h: video.videoHeight || st.height || 720 };
     view = { z: 1, tx: 0, ty: 0, nativeZ: 1, cw: 0, ch: 0, sw: 0, sh: 0 };
     $('btn-light').hidden = !caps.torch; torchOn = false; $('btn-light').setAttribute('aria-pressed', 'false');
-    try { var devs = await navigator.mediaDevices.enumerateDevices(); $('btn-flip').hidden = devs.filter(function (d) { return d.kind === 'videoinput'; }).length < 2; } catch (e) { /* ignore */ }
     video.hidden = false; frozen.hidden = true; frozenMode = false;
     layout();
-    say('Camera ready. Press Read.');
+    if (!quiet) say('Camera ready. Press Read.');
+    try { var devs = await navigator.mediaDevices.enumerateDevices(); $('btn-flip').hidden = devs.filter(function (d) { return d.kind === 'videoinput'; }).length < 2; } catch (e) { /* ignore */ }
   }
-  function stopCamera() { if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); } stream = null; track = null; caps = {}; }
+  function stopCamera() { camRun++; if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); } stream = null; track = null; caps = {}; }
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) { stopCamera(); window.speechSynthesis && speechSynthesis.cancel(); }
     else if (!frozenMode) startCamera();
@@ -555,7 +561,7 @@
     if (this === active()) navButtons();
   };
   Reader.prototype.go = function (n) { this.page = Math.max(0, Math.min(this.pages - 1, n)); this.show(); };
-  Reader.prototype.pageOf = function (el) { var x = el.getBoundingClientRect().left - this.flow.getBoundingClientRect().left + this.page * this.W; return Math.floor((x + 2) / this.W); };
+  Reader.prototype.pageOf = function (el) { var x = el.getBoundingClientRect().left - this.flow.getBoundingClientRect().left; return Math.floor((x + 2) / this.W); };
   function navButtons() { var r = active(); $('btn-prev').disabled = r.page <= 0; $('btn-next').disabled = r.page >= r.pages - 1; }
   function repage() { if (app.dataset.mode !== 'result') return; var r = active(); r.paginate(true); }
 
@@ -882,8 +888,8 @@
     boxes.innerHTML = ''; RT.tokens = []; RT.flow.innerHTML = ''; RD.tokens = []; RD.flow.innerHTML = '';
     app.setAttribute('data-mode', 'live'); app.setAttribute('data-view', 'picture');
     frozen.hidden = true; frozenMode = false; view.z = 1; view.tx = 0; view.ty = 0;
-    if (haveCamera && stream) { video.hidden = false; media = { w: video.videoWidth || media.w, h: video.videoHeight || media.h }; layout(); if (!quiet) say('Camera ready. Press Read.'); }
-    else startCamera();
+    if (haveCamera && stream) { video.hidden = false; media = { w: video.videoWidth || media.w, h: video.videoHeight || media.h }; setZoom(1); layout(); if (!quiet) say('Camera ready. Press Read.'); }
+    else startCamera(quiet);
     $('btn-read').focus({ preventScroll: true });
   }
 
